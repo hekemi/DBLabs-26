@@ -15,6 +15,16 @@ REFERENCE_TABLES = {
     "otc": {"title": "Отчества", "column": "otc"},
     "street": {"title": "Улицы", "column": "street"},
 }
+FILTER_COLUMNS = {
+    "Фамилия": "f.fam",
+    "Имя": "n.name_",
+    "Отчество": "o.otc",
+    "Улица": "s.street",
+    "Дом": "m.build",
+    "Корпус": "m.build_k",
+    "Квартира": "m.appr",
+    "Телефон": "m.telephone",
+}
 
 def reset_filters() -> None:
     for column in (
@@ -50,7 +60,7 @@ def reference_options(table: str) -> dict[int, str]:
     return {row[0]: row[1] for row in rows}
 
 
-def load_main_records() -> pd.DataFrame:
+def load_main_records(filters: dict[str, str] | None = None) -> pd.DataFrame:
     query = """
         SELECT
             m.uniq_id AS "ID",
@@ -67,10 +77,34 @@ def load_main_records() -> pd.DataFrame:
         JOIN name_ AS n ON n.id = m.name_
         LEFT JOIN otc AS o ON o.id = m.otc
         LEFT JOIN street AS s ON s.id = m.street
-        ORDER BY m.uniq_id
     """
+    conditions = []
+    parameters = []
+    for column, value in (filters or {}).items():
+        if value:
+            conditions.append(
+                "instr(casefold(COALESCE(CAST("
+                f"{FILTER_COLUMNS[column]} AS TEXT), '')), casefold(?)) > 0"
+            )
+            parameters.append(value)
+    if conditions:
+        query += " WHERE " + " AND ".join(conditions)
+    query += " ORDER BY m.uniq_id"
+
     with get_connection() as connection:
-        return pd.read_sql_query(query, connection)
+        connection.create_function(
+            "casefold",
+            1,
+            lambda value: str(value).casefold() if value is not None else "",
+        )
+        rows = connection.execute(query, parameters).fetchall()
+    return pd.DataFrame.from_records(
+        rows,
+        columns=(
+            "ID", "Фамилия", "Имя", "Отчество", "Улица",
+            "Дом", "Корпус", "Квартира", "Телефон",
+        ),
+    )
 
 
 def execute_main_record(
@@ -320,7 +354,6 @@ def render_record_form(
 def render_main_page() -> None:
     st.title("Телефонный справочник")
     st.caption(f"База данных: {DB_PATH.name}")
-    records = load_main_records()
 
     with st.expander("Фильтры", expanded=True):
         filter_columns = (
@@ -338,17 +371,12 @@ def render_main_page() -> None:
                 )
         st.button("Сбросить фильтры", on_click=reset_filters)
 
-    filtered = records
-    for column, filter_value in filters.items():
-        if filter_value:
-            filtered = filtered[
-                filtered[column].astype(str).str.contains(
-                    filter_value,
-                    case=False,
-                    na=False,
-                    regex=False,
-                )
-            ]
+    records = load_main_records()
+    filtered = (
+        load_main_records(filters)
+        if any(filters.values())
+        else records
+    )
 
     st.write(f"Найдено записей: **{len(filtered)}**")
     table_event = st.dataframe(
@@ -377,14 +405,14 @@ def render_main_page() -> None:
         if records.empty:
             st.info("Нет записей для удаления.")
         else:
+            record_labels = {
+                row["ID"]: f'#{row["ID"]}: {row["Фамилия"]} {row["Телефон"]}'
+                for _, row in records.iterrows()
+            }
             selected = st.selectbox(
                 "Запись для удаления",
                 records["ID"].tolist(),
-                format_func=lambda record_id: (
-                    f"#{record_id}: "
-                    f"{records.loc[records['ID'] == record_id, 'Фамилия'].iloc[0]} "
-                    f"{records.loc[records['ID'] == record_id, 'Телефон'].iloc[0]}"
-                ),
+                format_func=lambda record_id: record_labels[record_id],
                 key="delete_record_id",
             )
             if st.button("Удалить запись", type="secondary"):
